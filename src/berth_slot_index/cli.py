@@ -17,17 +17,17 @@ from berth_slot_index.core.quay_wal_store import (
     TerminalIndexConfig,
     load_terminal_config,
 )
-from berth_slot_index.draft_inverted_seg.service import DraftInvertedSegService
 from berth_slot_index.port_replay_verifier.service import PortReplayVerifierService
-from berth_slot_index.quay_epoch_catalog.contracts import EpochNotFoundError
-from berth_slot_index.quay_epoch_catalog.service import QuayEpochCatalogService
+from berth_slot_index.quay_epoch_catalog.service import (
+    QuayEpochCatalogService,
+    TieredDeltaPublishService,
+)
 from berth_slot_index.storm_withdraw_mgr.contracts import (
     StormRollbackRequest,
     VesselWithdrawalRequest,
 )
 from berth_slot_index.storm_withdraw_mgr.service import StormWithdrawMgrService
 from berth_slot_index.tombstone_compactor.service import TombstoneCompactorService
-from berth_slot_index.vessel_delta_ingest.service import VesselDeltaIngestService
 
 
 def _project_root() -> Path:
@@ -56,31 +56,18 @@ def _publish_file_into_catalog(
     expected_lock_version: int | None = None,
     note: str = "",
 ) -> dict[str, Any]:
-    ingest = VesselDeltaIngestService(config)
-    seg_svc = DraftInvertedSegService(config)
-    catalog = QuayEpochCatalogService(store)
-
-    try:
-        active_snap = catalog.load_active_snapshot()
-        existing_live = active_snap.live_slots()
-    except EpochNotFoundError:
-        existing_live = ()
-
-    batch = ingest.ingest_json_file(input_path, existing_live_slots=existing_live)
-    seg_report = seg_svc.build_segment(batch.merged_live_slots)
-    ptr = catalog.get_active_pointer()
-    next_ver = (ptr.lock_version + 1) if ptr else 1
-    tag = version_tag or f"{batch.batch_id}-v{next_ver}"
-    meta, new_ptr = catalog.publish_epoch(
-        version_tag=tag,
-        slots=batch.merged_live_slots,
-        segment=seg_report.snapshot,
+    tiered = TieredDeltaPublishService(store=store, config=config)
+    payload = json.loads(Path(input_path).read_text(encoding="utf-8"))
+    outcome = tiered.publish_payload(
+        payload,
+        version_tag=version_tag,
         expected_lock_version=expected_lock_version,
         note=note or f"published from {input_path.name}",
     )
+    batch = outcome.batch
     return {
-        "epoch": meta.to_dict(),
-        "pointer": new_ptr.to_dict(),
+        "epoch": outcome.epoch.to_dict(),
+        "pointer": outcome.pointer.to_dict(),
         "ingest": {
             "batch_id": batch.batch_id,
             "accepted_upsert_count": len(batch.accepted_upserts),
@@ -89,7 +76,8 @@ def _publish_file_into_catalog(
             "quarantined_count": len(batch.quarantined),
             "quarantined": [q.to_dict() for q in batch.quarantined],
         },
-        "segment": seg_report.to_dict(),
+        "segment": outcome.merged_segment.to_summary_dict(),
+        "tier": outcome.tier_dict(),
     }
 
 

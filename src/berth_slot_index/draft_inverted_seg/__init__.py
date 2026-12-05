@@ -6,6 +6,7 @@ from .contracts import (
     SegmentBuildReport,
     SegmentDiffSummary,
 )
+from .posting_builder import merge_segment_layers
 from .service import DraftInvertedSegService
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "PostingEntry",
     "SegmentBuildReport",
     "SegmentDiffSummary",
+    "merge_segment_layers",
 ]

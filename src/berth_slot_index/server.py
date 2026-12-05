@@ -19,20 +19,21 @@ from berth_slot_index.core.quay_wal_store import (
     TerminalIndexConfig,
     load_terminal_config,
 )
-from berth_slot_index.draft_inverted_seg.service import DraftInvertedSegService
 from berth_slot_index.port_replay_verifier.service import PortReplayVerifierService
 from berth_slot_index.quay_epoch_catalog.contracts import (
     EpochConflictError,
     EpochNotFoundError,
 )
-from berth_slot_index.quay_epoch_catalog.service import QuayEpochCatalogService
+from berth_slot_index.quay_epoch_catalog.service import (
+    QuayEpochCatalogService,
+    TieredDeltaPublishService,
+)
 from berth_slot_index.storm_withdraw_mgr.contracts import (
     StormRollbackRequest,
     VesselWithdrawalRequest,
 )
 from berth_slot_index.storm_withdraw_mgr.service import StormWithdrawMgrService
 from berth_slot_index.tombstone_compactor.service import TombstoneCompactorService
-from berth_slot_index.vessel_delta_ingest.service import VesselDeltaIngestService
 
 ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "服务健康状态、SQLite WAL 模式与当前活跃世代"},
@@ -41,7 +42,7 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/vouchers", "summary": "查询已签发的封港回滚与撤船凭证"},
     {"method": "GET", "path": "/api/tombstones", "summary": "查询撤船墓碑与待合并回收评估计划"},
     {"method": "GET", "path": "/api/audits", "summary": "查询历史全量重放对账记录"},
-    {"method": "POST", "path": "/api/publish", "summary": "接入船舶档期增量流、构建倒排段并 CAS 发布新世代"},
+    {"method": "POST", "path": "/api/publish", "summary": "接入船舶档期增量流、挂接分层增量段并 CAS 发布新世代"},
     {"method": "POST", "path": "/api/search", "summary": "执行单条或批量拼批可泊窗口多特征秩融合检索"},
     {"method": "POST", "path": "/api/rollback", "summary": "执行临时封港全世代原子回滚并签发撤单凭证"},
     {"method": "POST", "path": "/api/withdraw", "summary": "按船舶 IMO 或泊区定向撤船标墓碑"},
@@ -56,9 +57,12 @@ class BerthRuntimeContext:
     def __init__(self, db_path: str | Path, config_path: str | Path | None = None) -> None:
         self.config: TerminalIndexConfig = load_terminal_config(config_path)
         self.store = QuayWalStore(db_path)
-        self.ingest = VesselDeltaIngestService(self.config)
-        self.seg_svc = DraftInvertedSegService(self.config)
         self.catalog = QuayEpochCatalogService(self.store)
+        self.tiered_publish = TieredDeltaPublishService(
+            store=self.store,
+            catalog=self.catalog,
+            config=self.config,
+        )
         self.search = BerthSearchExecService(catalog=self.catalog, config=self.config)
         self.withdraw = StormWithdrawMgrService(
             store=self.store,
@@ -182,32 +186,8 @@ class BerthSlotRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             if path == "/api/publish":
-                try:
-                    existing = rt.catalog.load_active_snapshot().live_slots()
-                except EpochNotFoundError:
-                    existing = ()
-                batch = rt.ingest.ingest_payload(body, existing_live_slots=existing)
-                seg_report = rt.seg_svc.build_segment(batch.merged_live_slots)
-                ptr = rt.catalog.get_active_pointer()
-                next_seq = (ptr.lock_version + 1) if ptr else 1
-                ver_tag = str(body.get("version_tag") or f"{batch.batch_id}-v{next_seq}")
-                exp_lock = body.get("expected_lock_version")
-                meta, new_ptr = rt.catalog.publish_epoch(
-                    version_tag=ver_tag,
-                    slots=batch.merged_live_slots,
-                    segment=seg_report.snapshot,
-                    expected_lock_version=(int(exp_lock) if exp_lock is not None else None),
-                    note=str(body.get("note") or f"api publish {batch.batch_id}"),
-                )
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "epoch": meta.to_dict(),
-                        "pointer": new_ptr.to_dict(),
-                        "ingest": batch.to_dict(),
-                        "segment": seg_report.to_dict(),
-                    },
-                )
+                outcome = rt.tiered_publish.publish_payload(body)
+                self._send_json(HTTPStatus.OK, outcome.to_dict())
             elif path == "/api/search":
                 if isinstance(body.get("queries"), list):
                     queries = [BerthSearchQuery.from_dict(item) for item in body["queries"]]

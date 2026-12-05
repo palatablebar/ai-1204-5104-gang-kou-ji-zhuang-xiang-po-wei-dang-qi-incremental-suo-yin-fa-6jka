@@ -16,38 +16,11 @@ from .contracts import (
     EpochNotFoundError,
     EpochSnapshot,
 )
-
-
-def _row_to_metadata(row: sqlite3.Row) -> EpochMetadata:
-    return EpochMetadata(
-        epoch_id=int(row["epoch_id"]),
-        version_tag=str(row["version_tag"]),
-        parent_epoch_id=int(row["parent_epoch_id"]) if row["parent_epoch_id"] is not None else None,
-        status=str(row["status"]),
-        slot_count=int(row["slot_count"]),
-        tombstone_count=int(row["tombstone_count"]),
-        segment_digest=str(row["segment_digest"]),
-        created_utc=str(row["created_utc"]),
-        note=str(row["note"]),
-    )
-
-
-def _row_to_slot(row: sqlite3.Row) -> BerthSlotSpec:
-    tags = tuple(json.loads(str(row["cargo_tags_json"])))
-    return BerthSlotSpec(
-        slot_key=str(row["slot_key"]),
-        quay_code=str(row["quay_code"]),
-        berth_no=str(row["berth_no"]),
-        vessel_imo=str(row["vessel_imo"]),
-        voyage_code=str(row["voyage_code"]),
-        start_ts_utc=str(row["start_ts_utc"]),
-        end_ts_utc=str(row["end_ts_utc"]),
-        draft_depth_m=float(row["draft_depth_m"]),
-        crane_count=int(row["crane_count"]),
-        reefer_plugs=int(row["reefer_plugs"]),
-        cargo_tags=tags,
-        is_tombstone=bool(int(row["is_tombstone"])),
-    )
+from .delta_chain import (
+    materialize_epoch_view,
+    row_to_metadata as _row_to_metadata,
+    row_to_slot as _row_to_slot,
+)
 
 
 def fetch_active_pointer(store: QuayWalStore) -> ActiveEpochPointer | None:
@@ -113,8 +86,8 @@ def publish_epoch_cas(
                 """
                 INSERT INTO index_epochs (
                     version_tag, parent_epoch_id, status, slot_count,
-                    tombstone_count, segment_digest, created_utc, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    tombstone_count, segment_digest, layer_kind, created_utc, note
+                ) VALUES (?, ?, ?, ?, ?, ?, 'BASE', ?, ?)
                 """,
                 (
                     version_tag,
@@ -287,6 +260,18 @@ def switch_active_epoch_cas(
 
 def read_epoch_snapshot(store: QuayWalStore, epoch_id: int) -> EpochSnapshot:
     with store.read_connection() as conn:
+        kind_row = conn.execute(
+            "SELECT layer_kind FROM index_epochs WHERE epoch_id = ?",
+            (epoch_id,),
+        ).fetchone()
+        if kind_row is None:
+            raise EpochNotFoundError(f"epoch {epoch_id} not found")
+        layer_kind = str(kind_row["layer_kind"])
+
+        if layer_kind == "DELTA":
+            # 分层增量世代：沿链合并各层段，物化逻辑整段视图（TRAP-61）
+            return materialize_epoch_view(store, epoch_id)
+
         meta_row = conn.execute(
             "SELECT * FROM index_epochs WHERE epoch_id = ?",
             (epoch_id,),
@@ -334,7 +319,12 @@ def delete_reclaimable_epochs(
     retain_recent: int,
     pinned_epoch_ids: Iterable[int] = (),
 ) -> list[int]:
-    """回收超出保留窗口且非活跃、非锚定的历史旧世代段数据。"""
+    """回收超出保留窗口且非活跃、非锚定的历史旧世代段数据。
+
+    链式祖先保护（TRAP-62）：任何被保留的 DELTA 世代物化时依赖其全部
+    祖先直至最近 BASE 世代，因此回收前先把这些祖先并入保留集合，
+    杜绝误删底层段导致分层链断裂。
+    """
     pinned = set(int(e) for e in pinned_epoch_ids)
     reclaimed: list[int] = []
     with store.write_transaction() as conn:
@@ -345,9 +335,26 @@ def delete_reclaimable_epochs(
             pinned.add(int(ptr["active_epoch_id"]))
 
         rows = conn.execute(
-            "SELECT epoch_id, status FROM index_epochs ORDER BY epoch_id DESC"
+            "SELECT epoch_id, status, parent_epoch_id, layer_kind FROM index_epochs ORDER BY epoch_id DESC"
         ).fetchall()
         keep_ids = {int(row["epoch_id"]) for row in rows[: max(1, retain_recent)]} | pinned
+
+        by_id = {int(row["epoch_id"]): row for row in rows}
+        stack = list(keep_ids)
+        while stack:
+            eid = stack.pop()
+            node = by_id.get(eid)
+            if node is None:
+                continue
+            if str(node["layer_kind"]) != "DELTA":
+                continue
+            parent_id = node["parent_epoch_id"]
+            if parent_id is None:
+                continue
+            parent_id = int(parent_id)
+            if parent_id not in keep_ids:
+                keep_ids.add(parent_id)
+                stack.append(parent_id)
 
         for row in rows:
             eid = int(row["epoch_id"])

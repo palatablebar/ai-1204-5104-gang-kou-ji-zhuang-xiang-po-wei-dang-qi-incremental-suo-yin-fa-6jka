@@ -36,7 +36,8 @@
   "softmax_temperature": 1.0,
   "compaction": {
     "retain_recent_epochs": 4,
-    "tombstone_ratio_trigger": 0.20
+    "tombstone_ratio_trigger": 0.20,
+    "max_pending_layers": 6
   },
   "voucher_signing_salt": "CNSHA-BERTH-EPOCH-V1"
 }

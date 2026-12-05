@@ -63,11 +63,13 @@ def evaluate_compaction_plan(
             if ep.epoch_id not in keep and ep.status != "RECLAIMED"
         )
     )
+    pending_layers = catalog.count_pending_layers(snapshot.metadata.epoch_id)
     should_compact = (
         tomb_count > 0
         or ratio >= config.tombstone_ratio_trigger
         or len(uncompacted) > 0
         or len(reclaimable) > 0
+        or pending_layers >= config.max_pending_layers
     )
     return CompactionPlan(
         active_epoch_id=snapshot.metadata.epoch_id,
@@ -77,6 +79,7 @@ def evaluate_compaction_plan(
         tombstone_ratio=ratio,
         should_compact=should_compact,
         reclaimable_epoch_ids=reclaimable,
+        pending_layer_count=pending_layers,
     )
 
 

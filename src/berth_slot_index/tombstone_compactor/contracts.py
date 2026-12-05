@@ -32,7 +32,7 @@ class TombstoneEntry:
 
 @dataclass(frozen=True)
 class CompactionPlan:
-    """合并前的墓碑占比评估与待回收旧世代预览。"""
+    """合并前的墓碑占比评估、分层段积压与待回收旧世代预览。"""
 
     active_epoch_id: int
     live_slot_count: int
@@ -41,6 +41,7 @@ class CompactionPlan:
     tombstone_ratio: float
     should_compact: bool
     reclaimable_epoch_ids: tuple[int, ...]
+    pending_layer_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,6 +50,7 @@ class CompactionPlan:
             "tombstone_slot_count": self.tombstone_slot_count,
             "uncompacted_registry_count": self.uncompacted_registry_count,
             "tombstone_ratio": round(self.tombstone_ratio, 4),
+            "pending_layer_count": self.pending_layer_count,
             "should_compact": self.should_compact,
             "reclaimable_epoch_ids": list(self.reclaimable_epoch_ids),
         }

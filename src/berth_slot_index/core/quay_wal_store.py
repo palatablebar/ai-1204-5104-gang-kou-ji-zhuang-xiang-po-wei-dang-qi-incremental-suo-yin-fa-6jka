@@ -49,6 +49,7 @@ DEFAULT_TERMINAL_CONFIG: dict[str, Any] = {
     "compaction": {
         "retain_recent_epochs": 4,
         "tombstone_ratio_trigger": 0.20,
+        "max_pending_layers": 8,
     },
     "voucher_signing_salt": "CNSHA-BERTH-EPOCH-V1",
 }
@@ -81,6 +82,7 @@ class TerminalIndexConfig:
     softmax_temperature: float
     retain_recent_epochs: int
     tombstone_ratio_trigger: float
+    max_pending_layers: int
     voucher_signing_salt: str
 
     @classmethod
@@ -120,6 +122,7 @@ class TerminalIndexConfig:
             softmax_temperature=max(1e-6, float(merged.get("softmax_temperature", 1.0))),
             retain_recent_epochs=max(1, int(comp["retain_recent_epochs"])),
             tombstone_ratio_trigger=float(comp["tombstone_ratio_trigger"]),
+            max_pending_layers=max(1, int(comp.get("max_pending_layers", 8))),
             voucher_signing_salt=str(merged.get("voucher_signing_salt", "CNSHA-BERTH-EPOCH-V1")),
         )
 
@@ -207,6 +210,7 @@ CREATE TABLE IF NOT EXISTS index_epochs (
     slot_count INTEGER NOT NULL,
     tombstone_count INTEGER NOT NULL DEFAULT 0,
     segment_digest TEXT NOT NULL,
+    layer_kind TEXT NOT NULL DEFAULT 'BASE',
     created_utc TEXT NOT NULL,
     note TEXT NOT NULL,
     FOREIGN KEY (parent_epoch_id) REFERENCES index_epochs(epoch_id)
@@ -325,6 +329,18 @@ class QuayWalStore:
     def initialize(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_schema(conn)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """对旧版本库文件执行幂等列级迁移（分层增量段 layer_kind）。"""
+        epoch_cols = {
+            str(row["name"]) for row in conn.execute("PRAGMA table_info(index_epochs)").fetchall()
+        }
+        if "layer_kind" not in epoch_cols:
+            conn.execute(
+                "ALTER TABLE index_epochs ADD COLUMN layer_kind TEXT NOT NULL DEFAULT 'BASE'"
+            )
 
     def journal_mode(self) -> str:
         with self.connect() as conn:

@@ -116,6 +116,74 @@ def compute_segment_digest(
     return sha256_canonical(canonical_body)
 
 
+def merge_segment_layers(
+    layers: Iterable[InvertedSegmentSnapshot],
+    live_slot_keys: Iterable[str],
+    built_utc: str | None = None,
+) -> InvertedSegmentSnapshot:
+    """将分层增量段（ oldest -> newest ）合并为逻辑整段视图（TRAP-61）。
+
+    每个 slot_key 仅采纳其所含最新一层段的词项贡献（新层遮蔽旧层），
+    墓碑槽位由调用方通过 live_slot_keys 排除。由于词项提取是
+    (slot, config) 的纯函数，合并结果的 doc_count / avg_doc_len /
+    term_df / doc_lengths / 摘要与对同一存活集合全量重编的整段
+    逐位一致，从而保证分层检索与整段整理后的得分数值等价。
+    """
+    layer_list = list(layers)
+    live_keys = {str(key) for key in live_slot_keys}
+
+    # 每个槽位的"获胜层"：包含该槽位的最新一层（层序号越大越新）
+    winning_layer: dict[str, int] = {}
+    for layer_idx, segment in enumerate(layer_list):
+        for slot_key in segment.doc_lengths:
+            winning_layer[slot_key] = layer_idx
+
+    doc_lengths: dict[str, int] = {}
+    for slot_key in sorted(live_keys):
+        layer_idx = winning_layer.get(slot_key)
+        if layer_idx is None:
+            raise ValueError(
+                f"live slot {slot_key!r} missing from all segment layers; "
+                "delta chain is inconsistent"
+            )
+        doc_lengths[slot_key] = layer_list[layer_idx].doc_lengths[slot_key]
+
+    raw_postings: dict[str, list[PostingEntry]] = {}
+    draft_bucket_set: set[str] = set()
+    for layer_idx, segment in enumerate(layer_list):
+        for term, entries in segment.postings.items():
+            for entry in entries:
+                if entry.slot_key not in doc_lengths:
+                    continue
+                if winning_layer.get(entry.slot_key) != layer_idx:
+                    continue
+                raw_postings.setdefault(term, []).append(entry)
+                if term.startswith("draft_ge:"):
+                    draft_bucket_set.add(term)
+
+    frozen_postings: dict[str, tuple[PostingEntry, ...]] = {
+        term: tuple(sorted(entries, key=lambda e: e.slot_key))
+        for term, entries in sorted(raw_postings.items())
+    }
+    term_df: dict[str, int] = {
+        term: len(entries) for term, entries in frozen_postings.items()
+    }
+    doc_count = len(doc_lengths)
+    avg_doc_len = (sum(doc_lengths.values()) / doc_count) if doc_count > 0 else 0.0
+    digest = compute_segment_digest(frozen_postings, doc_lengths)
+
+    return InvertedSegmentSnapshot(
+        segment_digest=digest,
+        doc_count=doc_count,
+        avg_doc_len=round(avg_doc_len, 6),
+        postings=frozen_postings,
+        doc_lengths=doc_lengths,
+        term_df=term_df,
+        draft_buckets=tuple(sorted(draft_bucket_set)),
+        built_utc=built_utc or utc_now_iso(),
+    )
+
+
 def build_inverted_segment(
     slots: Iterable[BerthSlotSpec],
     config: TerminalIndexConfig,

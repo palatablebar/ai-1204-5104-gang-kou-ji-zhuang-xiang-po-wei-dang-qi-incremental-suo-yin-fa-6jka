@@ -11,8 +11,8 @@
 | 编号 | 子包 | 职责 |
 | :--- | :--- | :--- |
 | M1 | `vessel_delta_ingest` | 船舶靠泊增量事件解析、半开时间窗 `[start, end)` 边界校验、重叠冲突检测与脏数据隔离 |
-| M2 | `draft_inverted_seg` | 水深梯级/岸桥/冷箱/货类标签/小时桶倒排索引段构建与顺序无关 SHA-256 摘要计算 |
-| M3 | `quay_epoch_catalog` | SQLite WAL 不可变世代快照持久化、CAS 乐观锁活跃指针推进与历史世代回退 |
+| M2 | `draft_inverted_seg` | 水深梯级/岸桥/冷箱/货类标签/小时桶倒排索引段构建、分层段合并与顺序无关 SHA-256 摘要计算 |
+| M3 | `quay_epoch_catalog` | SQLite WAL 不可变世代快照持久化、CAS 乐观锁活跃指针推进、历史世代回退与分层 DELTA 增量段链物化 |
 | M4 | `berth_search_exec` | 数值稳定 BM25+水深适配多特征秩融合检索、单条/批量拼批不变性与空命中保护 |
 | M5 | `storm_withdraw_mgr` | 临时封港全世代原子回滚、按泊区/船舶 IMO 定向撤船与 SHA-256 撤单凭证签发 |
 | M6 | `tombstone_compactor` | 撤船墓碑过滤、僵尸泊位清零合并与超出保留窗口的过期旧段回收 |
@@ -20,7 +20,7 @@
 
 核心状态流转路径：
 
-`quay_epoch_catalog` 在 SQLite WAL 事务中推进或回滚活跃世代指针 → `draft_inverted_seg` 与 `tombstone_compactor` 生成与该世代绑定的倒排段并清理撤船墓碑 → `storm_withdraw_mgr` 在封港告警时执行原子回滚并签发防篡改凭证 → `berth_search_exec` 仅读取当前活跃世代执行可泊窗口检索（零僵尸泊位） → `port_replay_verifier` 重算倒排段摘要、核对窗口守恒并原子写入 JSON 审计证据。
+`quay_epoch_catalog` 在 SQLite WAL 事务中推进或回滚活跃世代指针 → 发布入口默认将增量批次挂为 `DELTA` 分层小段（仅落增量记录，压住发版写放大），待整理层数或墓碑占比越限时自动整段整理为自包含 `BASE` 世代 → `draft_inverted_seg` 与 `tombstone_compactor` 生成与该世代绑定的倒排段并清理撤船墓碑 → `storm_withdraw_mgr` 在封港告警时执行原子回滚并签发防篡改凭证 → `berth_search_exec` 仅读取当前活跃世代物化出的逻辑整段视图执行可泊窗口检索（零僵尸泊位，分层与整段整理后得分数值等价） → `port_replay_verifier` 重算倒排段摘要、核对窗口守恒并原子写入 JSON 审计证据。
 
 ## 快速开始
 

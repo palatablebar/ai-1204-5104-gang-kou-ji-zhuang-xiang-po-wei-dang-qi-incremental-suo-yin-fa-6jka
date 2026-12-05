@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from berth_slot_index.draft_inverted_seg.contracts import InvertedSegmentSnapshot
-from berth_slot_index.vessel_delta_ingest.contracts import BerthSlotSpec
+from berth_slot_index.vessel_delta_ingest.contracts import BerthSlotSpec, DeltaBatchResult
 
 
 class EpochConflictError(RuntimeError):
@@ -40,6 +40,7 @@ class EpochMetadata:
     segment_digest: str
     created_utc: str
     note: str
+    layer_kind: str = "BASE"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +51,7 @@ class EpochMetadata:
             "slot_count": self.slot_count,
             "tombstone_count": self.tombstone_count,
             "segment_digest": self.segment_digest,
+            "layer_kind": self.layer_kind,
             "created_utc": self.created_utc,
             "note": self.note,
         }
@@ -91,4 +93,43 @@ class EpochSnapshot:
             "live_slot_count": len(self.live_slots()),
             "tombstoned_slot_count": len(self.tombstoned_slots()),
             "segment": self.segment.to_summary_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class TieredPublishOutcome:
+    """分层增量发布的完整结果（世代元数据、增量批次与分层段信息）。"""
+
+    epoch: EpochMetadata
+    pointer: ActiveEpochPointer
+    batch: DeltaBatchResult
+    merged_segment: InvertedSegmentSnapshot
+    delta_segment_digest: str
+    layer_kind: str
+    pending_layers: int
+    collapsed_to_base: bool
+    collapse_reason: str | None
+    delta_live_records: int
+    delta_tombstone_records: int
+
+    def tier_dict(self) -> dict[str, Any]:
+        return {
+            "layer_kind": self.layer_kind,
+            "pending_layers": self.pending_layers,
+            "collapsed_to_base": self.collapsed_to_base,
+            "collapse_reason": self.collapse_reason,
+            "delta_live_records": self.delta_live_records,
+            "delta_tombstone_records": self.delta_tombstone_records,
+            "delta_segment_digest": self.delta_segment_digest,
+            "merged_segment_digest": self.merged_segment.segment_digest,
+            "merged_doc_count": self.merged_segment.doc_count,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch.to_dict(),
+            "pointer": self.pointer.to_dict(),
+            "ingest": self.batch.to_dict(),
+            "segment": self.merged_segment.to_summary_dict(),
+            "tier": self.tier_dict(),
         }

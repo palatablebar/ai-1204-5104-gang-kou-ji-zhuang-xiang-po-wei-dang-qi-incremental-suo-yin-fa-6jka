@@ -12,6 +12,7 @@ from .posting_builder import (
     diff_inverted_segments,
     extract_hour_bucket_tokens,
     format_draft_bucket_token,
+    merge_segment_layers,
     quantize_draft_bucket_mm,
     tokenize_free_text,
 )
@@ -36,6 +37,19 @@ class DraftInvertedSegService:
         new_seg: InvertedSegmentSnapshot,
     ) -> SegmentDiffSummary:
         return diff_inverted_segments(old_seg, new_seg)
+
+    def merge_layers(
+        self,
+        layers: Iterable[InvertedSegmentSnapshot],
+        live_slot_keys: Iterable[str],
+        built_utc: str | None = None,
+    ) -> InvertedSegmentSnapshot:
+        """合并分层增量段为逻辑整段视图（与全量重编数值等价，TRAP-61）。"""
+        return merge_segment_layers(
+            layers=layers,
+            live_slot_keys=live_slot_keys,
+            built_utc=built_utc,
+        )
 
     def required_draft_bucket_token(self, required_draft_m: float, include_ukc: bool = False) -> str:
         effective = required_draft_m + (self.config.under_keel_safety_m if include_ukc else 0.0)

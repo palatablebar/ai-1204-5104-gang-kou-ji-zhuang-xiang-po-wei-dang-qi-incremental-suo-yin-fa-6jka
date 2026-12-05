@@ -6,8 +6,9 @@ from .contracts import (
     EpochMetadata,
     EpochNotFoundError,
     EpochSnapshot,
+    TieredPublishOutcome,
 )
-from .service import QuayEpochCatalogService
+from .service import QuayEpochCatalogService, TieredDeltaPublishService
 
 __all__ = [
     "ActiveEpochPointer",
@@ -16,4 +17,6 @@ __all__ = [
     "EpochNotFoundError",
     "EpochSnapshot",
     "QuayEpochCatalogService",
+    "TieredDeltaPublishService",
+    "TieredPublishOutcome",
 ]

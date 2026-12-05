@@ -26,13 +26,21 @@
 3. **CAS 世代指针原子切换不变式**：`active_pointer.lock_version` 单调递增，任何携带过期 `expected_lock_version` 的发布、回滚、撤船或合并操作必须抛出 `EpochConflictError` 并回滚整个 SQLite WAL 事务。
 4. **拼批检索不变式**：`search_single(q)` 与 `search_batch([..., q, ...])` 对查询 `q` 返回的命中顺序、`fused_score` 与 `calibrated_prob` 逐位一致。
 5. **可泊窗口守恒与零僵尸泊位不变式**：活跃世代满足 `live_slots == metadata.slot_count == segment.doc_count == search_reachable_live` 且 `ghost_berth_count == 0`。
+6. **分层增量段数值等价不变式**：`DELTA` 世代沿 `parent_epoch_id` 链物化出的逻辑整段视图，其 `segment_digest`、`doc_count`、`avg_doc_len`、`term_df`、`doc_lengths` 与对同一存活集合全量重编的整段逐位一致；分层查询与整段整理（compact）后的泊位排序、吃水余量（`draft_margin_m`）与全部得分（`fused_score`、`calibrated_prob`）数值等价；已撤泊位的墓碑层对检索绝对不可见。
+
+### 1.3 分层增量段模型
+
+- `BASE` 世代：自包含全量泊位记录与整段倒排（首个世代、整段整理产物）。
+- `DELTA` 世代：仅落本层增量记录（存活 upsert + 撤船墓碑）与增量倒排段，经 `parent_epoch_id` 挂接最近 `BASE` 世代，压住发版写放大；世代元数据（`slot_count` / `tombstone_count` / `segment_digest`）一律登记物化整段视图口径。
+- 读取路径（检索、回滚、撤船、合并、重放对账）只消费物化后的逻辑整段视图：新层遮蔽旧层（同 `slot_key` 取最新层贡献），墓碑槽位从存活视图剔除但保留在墓碑层直至整段整理清除。
+- 整理策略：连续 `DELTA` 层数达到 `compaction.max_pending_layers` 或物化视图墓碑占比达到 `compaction.tombstone_ratio_trigger` 时，发布入口自动整段整理为新的 `BASE` 世代；旧段回收对存活分层链的祖先世代实施保留保护，链断裂前绝不回收。
 
 ## 2. SQLite WAL 表结构
 
-- `index_epochs`：记录每个世代的 `epoch_id`、`version_tag`、`parent_epoch_id`、`status`（`ACTIVE` / `SUPERSEDED` / `ROLLED_BACK` / `RECLAIMED`）、`slot_count`、`tombstone_count`、`segment_digest`。
+- `index_epochs`：记录每个世代的 `epoch_id`、`version_tag`、`parent_epoch_id`、`status`（`ACTIVE` / `SUPERSEDED` / `ROLLED_BACK` / `RECLAIMED`）、`slot_count`、`tombstone_count`、`segment_digest`、`layer_kind`（`BASE` 自包含整段 / `DELTA` 分层增量段）。
 - `active_pointer`：单行表（`singleton_id = 1`），记录 `active_epoch_id` 与 CAS 乐观锁 `lock_version`。
-- `berth_slot_records`：按 `(epoch_id, slot_key)` 存储各世代泊位档期及墓碑状态。
-- `inverted_segment_blobs`：按 `epoch_id` 持久化倒排链 `posting_json` 与 BM25 语料统计 `stats_json`。
+- `berth_slot_records`：按 `(epoch_id, slot_key)` 存储各世代泊位档期及墓碑状态（`DELTA` 世代仅存本层增量记录）。
+- `inverted_segment_blobs`：按 `epoch_id` 持久化倒排链 `posting_json` 与 BM25 语料统计 `stats_json`（`DELTA` 世代仅存本层增量段）。
 - `withdrawal_vouchers`：持久化封港回滚与定向撤船凭证及其 `signature_sha256`。
 - `tombstone_registry`：跟踪待清理撤船墓碑及 `compacted` 合并状态。
 - `compaction_runs`：记录每次墓碑清零合并与过期旧段回收流水。
@@ -48,7 +56,7 @@
 | `GET` | `/api/vouchers` | 返回已签发撤单凭证列表 |
 | `GET` | `/api/tombstones` | 返回墓碑登记与当前合并评估计划 |
 | `GET` | `/api/audits` | 返回历史重放对账记录 |
-| `POST` | `/api/publish` | 接收 `batch_id`、`events`、可选 `version_tag` 与 `expected_lock_version`；CAS 冲突返回 `409` |
+| `POST` | `/api/publish` | 接收 `batch_id`、`events`、可选 `version_tag` 与 `expected_lock_version`；CAS 冲突返回 `409`；响应含 `tier` 分层段信息块（`layer_kind`、`pending_layers`、`collapsed_to_base` 等） |
 | `POST` | `/api/search` | 接收单条查询对象或 `{"queries": [...]}` 批量查询列表 |
 | `POST` | `/api/rollback` | 接收 `storm_notice_id`、可选 `target_epoch_id`、`reason`、`voucher_output_path` |
 | `POST` | `/api/withdraw` | 接收 `storm_notice_id`、`vessel_imos`、`quay_codes`、`reason` |
